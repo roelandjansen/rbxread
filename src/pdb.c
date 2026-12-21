@@ -169,8 +169,8 @@ static int page_iterate_rows(const uint8_t *page, uint32_t page_size,
  *
  * Returns a newly allocated UTF-8 string, or NULL on allocation failure.
  */
-char *pdb_decode_string(const uint8_t *base, uint16_t offset,
-                        const uint8_t *end)
+static char *decode_string_raw(const uint8_t *base, uint16_t offset,
+                               const uint8_t *end)
 {
 	const uint8_t *p = base + offset;
 
@@ -276,6 +276,37 @@ char *pdb_decode_string(const uint8_t *base, uint16_t offset,
 
 	/* unknown encoding: return empty */
 	return strdup("");
+}
+
+/*
+ * Replace terminal control characters in a UTF-8 string, in place, with
+ * '?': C0 controls, DEL, and C1 controls (U+0080..U+009F, encoded as
+ * 0xC2 0x80..0x9F). Text from the stick is untrusted, and these would
+ * otherwise let it inject escape sequences when printed.
+ */
+void pdb_strip_controls(char *s)
+{
+	if (!s)
+		return;
+
+	for (unsigned char *p = (unsigned char *)s; *p; p++) {
+		if (*p < 0x20 || *p == 0x7f) {
+			*p = '?';
+		} else if (*p == 0xc2 && p[1] >= 0x80 && p[1] <= 0x9f) {
+			p[0] = '?';
+			p[1] = '?';
+			p++;
+		}
+	}
+}
+
+char *pdb_decode_string(const uint8_t *base, uint16_t offset,
+                        const uint8_t *end)
+{
+	char *s = decode_string_raw(base, offset, end);
+
+	pdb_strip_controls(s);
+	return s;
 }
 
 //
@@ -525,7 +556,12 @@ static int walk_table(const pdb_db_t *db, uint32_t table_index,
 
 	struct walk_ctx ctx = { .out = out, .parser = parser };
 
-	while (page_idx && page_idx != 0xffffffff) {
+	/* next_page comes from the file: a page that links to itself (or any
+	 * cycle) would loop forever. A valid chain visits each page at most
+	 * once, so cap the hops at the number of pages in the file. */
+	size_t max_hops = db->data_len / db->page_size;
+
+	while (page_idx && page_idx != 0xffffffff && max_hops-- > 0) {
 		const uint8_t          *page = page_ptr(db, page_idx);
 		
 		if (!page)
@@ -789,7 +825,10 @@ pdb_db_t *pdb_open(const char *path)
 	db->page_size  = fhdr->len_page;
 	db->num_tables = fhdr->num_tables;
 
-	if (db->page_size == 0 || db->page_size > 65536) {
+	/* Real exports use 4096. A page must hold at least the page header
+	 * and the row index read from its end, or page_iterate_rows() and
+	 * walk_table() read past the page and the buffer. */
+	if (db->page_size < 512 || db->page_size > 65536) {
 		fprintf(stderr, "pdb_open: implausible page size %u\n", db->page_size);
 		free(db->data);
 		free(db);
@@ -1029,6 +1068,55 @@ const char *pdb_file_type_str(uint8_t file_type)
 }
 
 //
+// Path safety
+//
+
+int pdb_path_is_safe(const char *DB_PATH)
+{
+	if (!DB_PATH || !*DB_PATH)
+		return 0;
+
+	const char *P = DB_PATH;
+
+	while (*P) {
+		const char *SEP = strchr(P, '/');
+		size_t      LEN = SEP ? (size_t)(SEP - P) : strlen(P);
+
+		if (LEN == 2 && P[0] == '.' && P[1] == '.')
+			return 0;
+
+		if (!SEP)
+			break;
+
+		P = SEP + 1;
+	}
+
+	return 1;
+}
+
+int pdb_path_within_root(const char *USB_ROOT, const char *FULL_PATH)
+{
+	char *REAL_ROOT = realpath(USB_ROOT, NULL);
+	char *REAL_PATH = realpath(FULL_PATH, NULL);
+	int   OK        = 0;
+
+	if (REAL_ROOT && REAL_PATH) {
+		size_t ROOT_LEN = strlen(REAL_ROOT);
+
+		/* "/" as root: everything is inside */
+		if (ROOT_LEN == 1 && REAL_ROOT[0] == '/')
+			OK = 1;
+		else
+			OK = strncmp(REAL_PATH, REAL_ROOT, ROOT_LEN) == 0 &&
+			     REAL_PATH[ROOT_LEN] == '/';
+	}
+
+	free(REAL_ROOT);
+	free(REAL_PATH);
+	return OK;
+}
+
+//
 // Playback
 //
 
@@ -1054,6 +1142,13 @@ int pdb_play_track(const char *USB_ROOT, const pdb_track_t *TRACK)
 		ROOT_LEN--;
 
 	memcpy(FULL_PATH + ROOT_LEN, TRACK->file_path, FILE_LEN + 1);
+
+	if (!pdb_path_is_safe(TRACK->file_path) ||
+	    !pdb_path_within_root(USB_ROOT, FULL_PATH)) {
+		fprintf(stderr, "pdb_play_track: refusing path outside the USB root: '%s'\n",
+		        FULL_PATH);
+		return -1;
+	}
 
 	if (access(FULL_PATH, R_OK) != 0) {
 		fprintf(stderr, "pdb_play_track: cannot access '%s'\n", FULL_PATH);

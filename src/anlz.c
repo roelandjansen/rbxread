@@ -8,6 +8,7 @@
 #define _POSIX_C_SOURCE 200809L  /* open() O_NOFOLLOW, fdopen() */
 
 #include "anlz.h"
+#include "pdb.h"   /* pdb_strip_controls() */
 
 #include <stdio.h>
 #include <stdlib.h>
@@ -61,6 +62,7 @@ static char *decode_utf16(const uint8_t *src, uint16_t len_bytes,
 	iconv(cd, (char **)&src, &inlen, &outp, &outlen);
 	iconv_close(cd);
 	*outp = '\0';
+	pdb_strip_controls(out);   /* untrusted text: no terminal escapes */
 	return out;
 }
 
