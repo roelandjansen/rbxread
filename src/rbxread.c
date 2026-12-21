@@ -162,6 +162,10 @@ static void build_anlz_path(const rbx_paths_t *paths, const char *analyze_path,
 	if (!analyze_path || analyze_path[0] == '\0')
 		return;
 
+	/* analyze_path comes from the database: no ".." escapes */
+	if (!pdb_path_is_safe(analyze_path))
+		return;
+
 	snprintf(out, outlen, "%s%s", paths->root, analyze_path);
 
 	/* also try with .DAT and .EXT if file doesn't exist */
@@ -173,6 +177,10 @@ static void build_anlz_path(const rbx_paths_t *paths, const char *analyze_path,
 				out[len] = '\0';
 		}
 	}
+
+	/* an existing file must not be a symlink leading off the stick */
+	if (path_exists(out) && !pdb_path_within_root(paths->root, out))
+		out[0] = '\0';
 }
 
 //
@@ -863,16 +871,44 @@ static void basename_with_id(const char *BASENAME, uint32_t ID,
 // file_path is stored with a leading '/', so a trailing '/' on ROOT is
 // dropped to avoid a doubled slash. Writes into OUT (size OUT_SIZE).
 //
+// FILE_PATH comes from the database and is untrusted: a ".." component, or
+// a symlink on the stick, must not make the export read a file from outside
+// the stick. Returns 0 if OUT is safe to read, -1 (with a message) if not.
+//
 
-static void build_src_path(const char *ROOT, const char *FILE_PATH,
-                           char *OUT, size_t OUT_SIZE)
+static int build_src_path(const char *ROOT, const char *FILE_PATH,
+                          char *OUT, size_t OUT_SIZE)
 {
 	size_t ROOT_LEN       = strlen(ROOT);
 	int    ROOT_HAS_SLASH = (ROOT_LEN > 0 && ROOT[ROOT_LEN - 1] == '/');
 
-	snprintf(OUT, OUT_SIZE, "%.*s%s",
-	         (int)(ROOT_HAS_SLASH ? ROOT_LEN - 1 : ROOT_LEN), ROOT,
-	         FILE_PATH);
+	OUT[0] = '\0';
+
+	if (!pdb_path_is_safe(FILE_PATH)) {
+		fprintf(stderr, "  skip: unsafe track path '%s'\n", FILE_PATH);
+		return -1;
+	}
+
+	int N = snprintf(OUT, OUT_SIZE, "%.*s%s",
+	                 (int)(ROOT_HAS_SLASH ? ROOT_LEN - 1 : ROOT_LEN), ROOT,
+	                 FILE_PATH);
+
+	if (N < 0 || (size_t)N >= OUT_SIZE) {
+		fprintf(stderr, "  skip: track path too long '%s'\n", FILE_PATH);
+		OUT[0] = '\0';
+		return -1;
+	}
+
+	if (!pdb_path_within_root(ROOT, OUT)) {
+		if (path_exists(OUT))
+			fprintf(stderr, "  skip: track path leaves the USB root '%s'\n", OUT);
+		else
+			fprintf(stderr, "  skip: source not found '%s'\n", OUT);
+		OUT[0] = '\0';
+		return -1;
+	}
+
+	return 0;
 }
 
 //
@@ -1090,10 +1126,25 @@ static void sanitize_component(const char *NAME, char *OUT, size_t OUT_SIZE)
 	for (size_t i = 0; NAME[i] && j + 1 < OUT_SIZE; i++) {
 		unsigned char C = (unsigned char)NAME[i];
 
-		OUT[j++] = (C == '/' || C < 0x20) ? '_' : (char)C;
+		OUT[j++] = (C == '/' || C < 0x20 || C == 0x7f) ? '_' : (char)C;
 	}
 
 	OUT[j] = '\0';
+
+	//
+	// "." and ".." would name the output directory itself or its parent,
+	// so --clean would delete files there. Replace a name made only of
+	// dots (or emptied by truncation) with underscores.
+	//
+
+	if (strspn(OUT, ".") == j) {
+		if (j == 0 && OUT_SIZE > 1) {
+			OUT[0] = '_';
+			OUT[1] = '\0';
+		} else {
+			memset(OUT, '_', j);
+		}
+	}
 }
 
 //
@@ -1273,7 +1324,10 @@ static int export_one_playlist(const pdb_db_t *db, const char *ROOT,
 		char SRC[PATH_MAX_LEN];
 		char DST[PATH_MAX_LEN];
 
-		build_src_path(ROOT, T->file_path, SRC, sizeof SRC);
+		if (build_src_path(ROOT, T->file_path, SRC, sizeof SRC) != 0) {
+			(*FAILED_OUT)++;
+			continue;
+		}
 
 		const char *BASE = path_basename(T->file_path);
 		char        LEAF[PATH_MAX_LEN];
@@ -1433,7 +1487,10 @@ static void cmd_export_tracks(const pdb_db_t *db, const rbx_paths_t *paths,
 		char DST[PATH_MAX_LEN];
 		char LEAF[PATH_MAX_LEN];
 
-		build_src_path(paths->root, T->file_path, SRC, sizeof SRC);
+		if (build_src_path(paths->root, T->file_path, SRC, sizeof SRC) != 0) {
+			FAILED++;
+			continue;
+		}
 
 		//
 		// Name by the unique track id so two tracks that share a
@@ -1591,7 +1648,10 @@ static void export_track_by_id(const pdb_db_t *db, const char *ROOT,
 	char SRC[PATH_MAX_LEN];
 	char DST[PATH_MAX_LEN];
 
-	build_src_path(ROOT, T->file_path, SRC, sizeof SRC);
+	if (build_src_path(ROOT, T->file_path, SRC, sizeof SRC) != 0) {
+		(*FAILED_OUT)++;
+		return;
+	}
 
 	const char *LEAF = path_basename(T->file_path);
 
@@ -1890,7 +1950,8 @@ static int apply_cue_group(const rbx_paths_t *paths, const pdb_track_t *track,
 
 	char ext_path[PATH_MAX_LEN];
 	if (build_ext_path(dat_path, ext_path, sizeof ext_path) == 0 &&
-	    path_exists(ext_path)) {
+	    path_exists(ext_path) &&
+	    pdb_path_within_root(paths->root, ext_path)) {
 		if (anlz_write_cues(ext_path, group, count) == 0) {
 			wrote_any = 1;
 		} else {

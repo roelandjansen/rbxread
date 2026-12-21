@@ -343,6 +343,30 @@ const char *pdb_file_type_str(uint8_t file_type);
 char *pdb_decode_string(const uint8_t *base, uint16_t offset,
                         const uint8_t *end);
 
+/*
+ * Replace C0/C1 control characters and DEL in a UTF-8 string with '?'
+ * (in place), so untrusted text cannot inject terminal escapes.
+ * pdb_decode_string() already applies this to its result.
+ */
+void pdb_strip_controls(char *s);
+
+//
+// Path safety (database paths are untrusted input)
+//
+
+/*
+ * Return 1 if a path from the database is safe to append to the USB root:
+ * non-empty and without any ".." component. Return 0 otherwise.
+ */
+int pdb_path_is_safe(const char *db_path);
+
+/*
+ * Return 1 if FULL_PATH exists and, with symlinks resolved, lies inside
+ * USB_ROOT (also resolved). Return 0 otherwise, including when either
+ * path cannot be resolved.
+ */
+int pdb_path_within_root(const char *usb_root, const char *full_path);
+
 //
 // Playback
 //
