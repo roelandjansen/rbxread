@@ -7,7 +7,7 @@
  * Reference: https://djl-analysis.deepsymmetry.org/rekordbox-export-analysis/exports.html
  */
 
-#define _POSIX_C_SOURCE 200809L
+#define _XOPEN_SOURCE 700  /* POSIX 2008 + XSI: realpath() */
 
 #include "pdb.h"
 
