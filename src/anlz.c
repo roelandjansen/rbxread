@@ -5,6 +5,8 @@
  * analysis files stored in PIONEER/USBANLZ/ on the USB media.
  */
 
+#define _POSIX_C_SOURCE 200809L  /* open() O_NOFOLLOW, fdopen() */
+
 #include "anlz.h"
 
 #include <stdio.h>
@@ -16,6 +18,7 @@
 #include <locale.h>
 #include <iconv.h>
 #include <unistd.h>
+#include <fcntl.h>
 
 //
 // Internal helpers
@@ -85,7 +88,10 @@ static void walk_sections(const uint8_t *data, size_t data_len,
 		uint32_t len_tag    = u32be((const uint8_t *)&shdr->len_tag);
 		uint32_t len_header = u32be((const uint8_t *)&shdr->len_header);
 
-		if (len_tag < len_header || pos + len_tag > data_len)
+		/* A section is at least its own header; len_tag == 0 would make
+		 * pos stand still and loop forever on a crafted file. */
+		if (len_header < sizeof(anlz_section_header_t) ||
+		    len_tag < len_header || len_tag > data_len - pos)
 			break;
 
 		const uint8_t *body     = data + pos + len_header;
@@ -830,6 +836,21 @@ int anlz_write_cues(const char *path, const anlz_cue_t *cues, uint32_t num_cues)
 		num_ranges = use_ext ? scan.num_pco2 : scan.num_pcob;
 	} else {
 		size_t insert_at = u32be(orig + 4);   /* file header len_header */
+
+		/* The value comes from the file: it must lie within it, or the
+		 * splice below copies past the end of orig and out. */
+		if (insert_at < sizeof(anlz_file_header_t) || insert_at > (size_t)flen) {
+			fwprintf(stderr,
+			        L"anlz_write_cues: invalid header length %zu in '%s'\n",
+			        insert_at, path);
+			free(orig);
+			free(mem_cues);
+			free(hot_cues);
+			free(sec_mem);
+			free(sec_hot);
+			return -1;
+		}
+
 		ranges[0].start = ranges[0].end = insert_at;
 		num_ranges = 1;
 	}
@@ -916,7 +937,20 @@ int anlz_write_cues(const char *path, const anlz_cue_t *cues, uint32_t num_cues)
 		return -1;
 	}
 
-	FILE *tf = fopen(tmp_path, "wb");
+	//
+	// The directory is on the stick, so a "<file>.tmp" there may be a
+	// planted symlink pointing off the stick; fopen("wb") would follow it
+	// and overwrite the target. Remove any leftover and create the temp
+	// file exclusively, without following links.
+	//
+
+	unlink(tmp_path);
+
+	int   tfd = open(tmp_path, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW, 0644);
+	FILE *tf  = tfd >= 0 ? fdopen(tfd, "wb") : NULL;
+
+	if (!tf && tfd >= 0)
+		close(tfd);
 
 	if (!tf) {
 		fwprintf(stderr, L"anlz_write_cues: cannot create '%s': %s\n",
