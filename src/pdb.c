@@ -1187,6 +1187,10 @@ int pdb_play_track(const char *USB_ROOT, const pdb_track_t *TRACK)
 	if (WIFEXITED(STATUS) && WEXITSTATUS(STATUS) == 0)
 		return 0;
 
-	fprintf(stderr, "mplayer exited with status %d\n", WEXITSTATUS(STATUS));
+	if (WIFSIGNALED(STATUS))
+		fprintf(stderr, "mplayer killed by signal %d\n", WTERMSIG(STATUS));
+	else
+		fprintf(stderr, "mplayer exited with status %d\n", WEXITSTATUS(STATUS));
+
 	return -1;
 }
