@@ -166,7 +166,10 @@ static void build_anlz_path(const rbx_paths_t *paths, const char *analyze_path,
 	if (!pdb_path_is_safe(analyze_path))
 		return;
 
-	snprintf(out, outlen, "%s%s", paths->root, analyze_path);
+	if (snprintf(out, outlen, "%s%s", paths->root, analyze_path) >= (int)outlen) {
+		out[0] = '\0';   /* cut short it would name another file */
+		return;
+	}
 
 	/* also try with .DAT and .EXT if file doesn't exist */
 	if (!path_exists(out)) {
@@ -398,26 +401,33 @@ static void print_track_csv(const pdb_db_t *db, const pdb_track_t *t)
 	const pdb_label_t  *label  = pdb_find_label(db, t->label_id);
 	const pdb_key_t    *key    = pdb_find_key(db, t->key_id);
 
-	/* Escape CSV fields: replace " with "" */
-	#define CSV_STR(s) ((s) ? (s) : "")
+	/* text fields, in column order: a " inside one is doubled */
+	const char *names[] = {
+		t->title,
+		artist ? artist->name : NULL,
+		album  ? album->name  : NULL,
+		genre  ? genre->name  : NULL,
+		label  ? label->name  : NULL,
+		key    ? key->name    : NULL,
+	};
 
 	printf("%u,", t->id);
-	printf("\"%s\",", CSV_STR(t->title));
-	printf("\"%s\",", artist && artist->name ? artist->name : "");
-	printf("\"%s\",", album && album->name ? album->name : "");
-	printf("\"%s\",", genre && genre->name ? genre->name : "");
-	printf("\"%s\",", label && label->name ? label->name : "");
-	printf("\"%s\",", key && key->name ? key->name : "");
+
+	for (size_t i = 0; i < sizeof names / sizeof names[0]; i++) {
+		csv_write_field(stdout, names[i]);
+		fputc(',', stdout);
+	}
+
 	printf("%u:%02u,", t->duration_sec / 60, t->duration_sec % 60);
 	printf("%.2f,", (float)t->bpm / 100.0f);
 	printf("%u,", t->year);
 	printf("%u,", t->rating);
 	printf("%u,", t->bit_rate);
 	printf("%u,", t->sample_rate);
-	printf("\"%s\",", CSV_STR(t->comment));
-	printf("\"%s\"\n", CSV_STR(t->file_path));
-
-	#undef CSV_STR
+	csv_write_field(stdout, t->comment);
+	fputc(',', stdout);
+	csv_write_field(stdout, t->file_path);
+	fputc('\n', stdout);
 }
 
 static void print_track_header(void)
@@ -634,7 +644,7 @@ static void cmd_track(const pdb_db_t *db, const rbx_paths_t *paths, uint32_t id)
 		char anlz_path[PATH_MAX_LEN];
 		build_anlz_path(paths, t->analyze_path, anlz_path, sizeof anlz_path);
 
-		anlz_file_t *anlz = anlz_open(anlz_path);
+		anlz_file_t *anlz = anlz_path[0] ? anlz_open(anlz_path) : NULL;
 
 		if (anlz) {
 			/*
@@ -644,7 +654,8 @@ static void cmd_track(const pdb_db_t *db, const rbx_paths_t *paths, uint32_t id)
 			 * than appending, or every cue would be double-counted.
 			 */
 			char ext_path[PATH_MAX_LEN];
-			if (build_ext_path(anlz_path, ext_path, sizeof ext_path) == 0) {
+			if (build_ext_path(anlz_path, ext_path, sizeof ext_path) == 0 &&
+			    pdb_path_within_root(paths->root, ext_path)) {
 				anlz_file_t *ext = anlz_open(ext_path);
 				if (ext && ext->num_cues > 0) {
 					for (uint32_t i = 0; i < anlz->num_cues; i++)
@@ -663,11 +674,13 @@ static void cmd_track(const pdb_db_t *db, const rbx_paths_t *paths, uint32_t id)
 			}
 
 			/* filter out invalid cues (time_ms beyond track duration) */
-			uint32_t max_ms = (t->duration_sec + 10) * 1000;
+			uint64_t max_ms = ((uint64_t)t->duration_sec + 10) * 1000;
 			uint32_t valid  = 0;
 			for (uint32_t i = 0; i < anlz->num_cues; i++) {
 				if (anlz->cues[i].time_ms <= max_ms)
 					anlz->cues[valid++] = anlz->cues[i];
+				else
+					free(anlz->cues[i].comment);
 			}
 			anlz->num_cues = valid;
 
@@ -692,7 +705,10 @@ static void cmd_track(const pdb_db_t *db, const rbx_paths_t *paths, uint32_t id)
 				for (uint32_t i = 0; i < anlz->num_cues; i++) {
 					const anlz_cue_t *c = &anlz->cues[i];
 					const char *type = (c->type == ANLZ_CUE_HOT) ? "HOT" : "MEM";
-					char slot = c->hot_cue ? ('A' + c->hot_cue - 1) : '-';
+					char slot = '-';
+
+					if (c->hot_cue)
+						slot = c->hot_cue <= 26 ? (char)('A' + c->hot_cue - 1) : '?';
 
 					printf("    [%s %c] %7u ms", type, slot, c->time_ms);
 
@@ -978,11 +994,19 @@ static int copy_file(const char *SRC, const char *DST)
 	if (access(DST, F_OK) == 0)
 		return 1;
 
-	int SRC_FD = open(SRC, O_RDONLY);
+	/* O_NONBLOCK: a FIFO on the stick would hang the open */
+	int         SRC_FD = open(SRC, O_RDONLY | O_NONBLOCK);
+	struct stat SRC_ST;
 
 	if (SRC_FD < 0) {
 		fprintf(stderr, "  copy: cannot open source '%s': %s\n",
 		        SRC, strerror(errno));
+		return -1;
+	}
+
+	if (fstat(SRC_FD, &SRC_ST) != 0 || !S_ISREG(SRC_ST.st_mode)) {
+		fprintf(stderr, "  copy: '%s' is not a regular file\n", SRC);
+		close(SRC_FD);
 		return -1;
 	}
 
@@ -1756,7 +1780,7 @@ static void export_track_cues_csv(FILE *out, const pdb_db_t *db,
 	char anlz_path[PATH_MAX_LEN];
 	build_anlz_path(paths, t->analyze_path, anlz_path, sizeof anlz_path);
 
-	anlz_file_t *anlz = anlz_open(anlz_path);
+	anlz_file_t *anlz = anlz_path[0] ? anlz_open(anlz_path) : NULL;
 	if (!anlz)
 		return;
 
@@ -1767,7 +1791,8 @@ static void export_track_cues_csv(FILE *out, const pdb_db_t *db,
 	 * cue would be exported twice.
 	 */
 	char ext_path[PATH_MAX_LEN];
-	if (build_ext_path(anlz_path, ext_path, sizeof ext_path) == 0) {
+	if (build_ext_path(anlz_path, ext_path, sizeof ext_path) == 0 &&
+	    pdb_path_within_root(paths->root, ext_path)) {
 		anlz_file_t *ext = anlz_open(ext_path);
 		if (ext && ext->num_cues > 0) {
 			for (uint32_t i = 0; i < anlz->num_cues; i++)
@@ -1890,6 +1915,14 @@ static int cmp_import_row_track_id(const void *a, const void *b)
 	return 0;
 }
 
+/* A number field, at most MAX: a larger one does not wrap to another value */
+static uint32_t csv_num(const char *s, uint32_t max)
+{
+	unsigned long v = strtoul(s, NULL, 10);
+
+	return v > max ? max : (uint32_t)v;
+}
+
 static int parse_import_row(char *line, import_row_t *row)
 {
 	char *fields[14];
@@ -1899,19 +1932,27 @@ static int parse_import_row(char *line, import_row_t *row)
 		return -1;
 
 	memset(row, 0, sizeof *row);
-	row->track_id = (uint32_t)strtoul(fields[0], NULL, 10);
+	row->track_id = csv_num(fields[0], UINT32_MAX);
 	snprintf(row->file_path, sizeof row->file_path, "%s", fields[3]);
 
-	row->cue.hot_cue      = (uint8_t)strtoul(fields[5], NULL, 10);
+	row->cue.hot_cue      = (uint8_t)csv_num(fields[5], UINT8_MAX);
 	row->cue.type         = row->cue.hot_cue ? ANLZ_CUE_HOT : ANLZ_CUE_MEMORY;
-	row->cue.time_ms      = (uint32_t)strtoul(fields[6], NULL, 10);
-	row->cue.is_loop      = (uint8_t)strtoul(fields[7], NULL, 10);
-	row->cue.loop_time_ms = (uint32_t)strtoul(fields[8], NULL, 10);
-	row->cue.color_id     = (uint8_t)strtoul(fields[9], NULL, 10);
-	row->cue.color_r      = (uint8_t)strtoul(fields[10], NULL, 10);
-	row->cue.color_g      = (uint8_t)strtoul(fields[11], NULL, 10);
-	row->cue.color_b      = (uint8_t)strtoul(fields[12], NULL, 10);
-	row->cue.comment      = fields[13][0] ? strdup(fields[13]) : NULL;
+	row->cue.time_ms      = csv_num(fields[6], UINT32_MAX);
+	row->cue.is_loop      = csv_num(fields[7], 1) ? 1 : 0;
+	row->cue.loop_time_ms = csv_num(fields[8], UINT32_MAX);
+	row->cue.color_id     = (uint8_t)csv_num(fields[9], UINT8_MAX);
+	row->cue.color_r      = (uint8_t)csv_num(fields[10], UINT8_MAX);
+	row->cue.color_g      = (uint8_t)csv_num(fields[11], UINT8_MAX);
+	row->cue.color_b      = (uint8_t)csv_num(fields[12], UINT8_MAX);
+
+	if (fields[13][0]) {
+		row->cue.comment = strdup(fields[13]);
+
+		if (!row->cue.comment)
+			return -1;
+
+		pdb_strip_controls(row->cue.comment);   /* as when read back */
+	}
 
 	return 0;
 }
@@ -1985,10 +2026,26 @@ static void cmd_import_cues(const pdb_db_t *db, const rbx_paths_t *paths,
 
 	import_row_t *rows = NULL;
 	size_t        num_rows = 0, cap_rows = 0;
+	size_t        line_no = 1;   /* the header */
 	char          line[8192];
 
 	while (fgets(line, sizeof line, in)) {
 		size_t len = strlen(line);
+
+		line_no++;
+
+		/* a line that does not fit: skip all of it, the rest is no row */
+		if (len == sizeof line - 1 && line[len - 1] != '\n') {
+			int c;
+
+			while ((c = fgetc(in)) != EOF && c != '\n')
+				;
+
+			fprintf(stderr, "import-cues: line %zu too long, skipped\n",
+			        line_no);
+			continue;
+		}
+
 		while (len > 0 && (line[len - 1] == '\n' || line[len - 1] == '\r'))
 			line[--len] = '\0';
 		if (len == 0)
@@ -2007,7 +2064,7 @@ static void cmd_import_cues(const pdb_db_t *db, const rbx_paths_t *paths,
 
 		if (parse_import_row(line, &rows[num_rows]) != 0) {
 			fprintf(stderr, "import-cues: skipping malformed line %zu\n",
-			        num_rows + 2);
+			        line_no);
 			continue;
 		}
 
@@ -2060,6 +2117,12 @@ static void cmd_import_cues(const pdb_db_t *db, const rbx_paths_t *paths,
 		} else {
 			uint32_t count = (uint32_t)(j - i);
 			anlz_cue_t *group = malloc(count * sizeof(anlz_cue_t));
+
+			if (!group) {
+				fprintf(stderr, "import-cues: out of memory\n");
+				break;
+			}
+
 			for (uint32_t k = 0; k < count; k++)
 				group[k] = rows[i + k].cue;
 
@@ -2152,6 +2215,129 @@ static void cmd_search(const pdb_db_t *db, const char *term)
 // Debug mode: raw PDB dump
 //
 
+//
+// Raw dumps for --debug pdb. The file is untrusted here as everywhere:
+// every page and every byte shown is checked to lie within it.
+//
+
+#define DBG_PAGE_HDR 40   /* rows start here, as in page_iterate_rows() */
+
+static uint16_t dbg_u16(const uint8_t *p)
+{
+	return (uint16_t)(p[0] | (p[1] << 8));
+}
+
+/* Page INDEX, or NULL unless all of it lies within the file */
+static const uint8_t *dbg_page(const pdb_db_t *db, uint32_t index)
+{
+	uint64_t start = (uint64_t)index * db->page_size;
+
+	if (start + db->page_size > db->data_len)
+		return NULL;
+
+	return db->data + start;
+}
+
+/* COUNT bytes from OFF, cut at LEN; with ascii set, as text on one line */
+static void dbg_dump(const uint8_t *base, size_t len, size_t off, size_t count,
+                     int per_line, int ascii)
+{
+	for (size_t i = 0; i < count && off + i < len; i++) {
+		uint8_t c = base[off + i];
+
+		if (ascii) {
+			putchar(c >= 32 && c < 127 ? c : '.');
+			continue;
+		}
+
+		if (i > 0 && i % (size_t)per_line == 0)
+			printf("\n      ");
+		printf("%02x ", c);
+	}
+
+	printf("\n");
+}
+
+static void dbg_table_pointers(const pdb_db_t *db, uint32_t *tracks_first)
+{
+	/* pdb_open() has checked that all num_tables entries are in the file */
+	const uint8_t *base = db->data + sizeof(pdb_file_header_t);
+
+	printf("\nTable pointers (raw):\n");
+
+	for (uint32_t i = 0; i < db->num_tables; i++) {
+		pdb_table_ptr_t tp;
+		const char     *name = "?";
+
+		memcpy(&tp, base + i * sizeof tp, sizeof tp);
+
+		switch (tp.type) {
+			case PDB_TABLE_TRACKS:           name = "TRACKS"; break;
+			case PDB_TABLE_GENRES:           name = "GENRES"; break;
+			case PDB_TABLE_ARTISTS:          name = "ARTISTS"; break;
+			case PDB_TABLE_ALBUMS:           name = "ALBUMS"; break;
+			case PDB_TABLE_LABELS:           name = "LABELS"; break;
+			case PDB_TABLE_KEYS:             name = "KEYS"; break;
+			case PDB_TABLE_COLORS:           name = "COLORS"; break;
+			case PDB_TABLE_PLAYLIST_TREE:    name = "PLAYLIST_TREE"; break;
+			case PDB_TABLE_PLAYLIST_ENTRY:   name = "PLAYLIST_ENTRY"; break;
+			case PDB_TABLE_HISTORY_PLAYLIST: name = "HISTORY_PL"; break;
+			case PDB_TABLE_HISTORY_ENTRY:    name = "HISTORY_ENT"; break;
+			case PDB_TABLE_ARTWORK:          name = "ARTWORK"; break;
+			default: break;
+		}
+
+		if (tp.type == PDB_TABLE_TRACKS && *tracks_first == 0)
+			*tracks_first = tp.first_page;
+
+		if (i < 20)
+			printf("  [%2u] type=%-3u %-15s first=%u last=%u\n",
+			       i, tp.type, name, tp.first_page, tp.last_page);
+	}
+}
+
+/* Header, row index and first row of one page */
+static void dbg_page_detail(const pdb_db_t *db, uint32_t index)
+{
+	const uint8_t    *page      = dbg_page(db, index);
+	const size_t      page_size = db->page_size;
+	pdb_page_header_t ph;
+
+	printf("\n  Page %u detailed:\n", index);
+
+	if (!page) {
+		printf("    ERROR: not in the file (data_len=%zu, page_size=%zu)\n",
+		       db->data_len, page_size);
+		return;
+	}
+
+	memcpy(&ph, page, sizeof ph);
+
+	printf("    page_idx=%u tbl_type=%u next_pg=%u page_flags=0x%02x\n",
+	       ph.page_index, ph.table_type, ph.next_page, ph.page_flags);
+	printf("    num_rows_small=%u num_rows_large=%u\n",
+	       ph.num_rows_small, ph.num_rows_large);
+	printf("    header bytes:\n      ");
+	dbg_dump(page, page_size, 0, DBG_PAGE_HDR, 32, 0);
+	printf("    last 32 bytes (row index area):\n      ");
+	dbg_dump(page, page_size, page_size - 32, 32, 32, 0);
+	printf("    data after the header:\n      ");
+	dbg_dump(page, page_size, DBG_PAGE_HDR, 128, 32, 0);
+
+	/* first row group, from the end: 2 bytes, presence flags, offsets */
+	uint16_t present  = dbg_u16(page + page_size - 4);
+	size_t   row0_off = DBG_PAGE_HDR + dbg_u16(page + page_size - 6);
+
+	printf("    presence=0x%04x row0 at 0x%04zx\n", present, row0_off);
+
+	if ((present & 1) && row0_off < page_size) {
+		printf("    row0 data:\n      ");
+		dbg_dump(page, page_size, row0_off, 128, 32, 0);
+		printf("      ASCII: ");
+		dbg_dump(page, page_size, row0_off, 128, 32, 1);
+	}
+}
+
 static void debug_pdb(const char *path)
 {
 	pdb_db_t *db = pdb_open(path);
@@ -2180,176 +2366,47 @@ static void debug_pdb(const char *path)
 	printf("History ent.   : %zu\n", db->num_history_entries);
 	print_bar();
 
-	/* dump raw page info for tracks table */
-	printf("\nFile header raw bytes (first 64):\n  ");
-	const uint8_t *fdata = db->data;
-	uint32_t page_size = db->page_size;
-	for (int i = 0; i < 64; i++) {
-		printf("%02x ", fdata[i]);
-		if ((i + 1) % 16 == 0) printf("\n  ");
-	}
-	printf("\n");
-	
-	printf("\nTable pointers (raw):\n");
-	const uint8_t *tbl_base = fdata + 32;  /* sizeof(pdb_file_header_t) = 32 */
-	
-	for (uint32_t i = 0; i < db->num_tables && i < 20; i++) {
-		const uint8_t *tp = tbl_base + i * 8;  /* 8 bytes per entry */
-		uint32_t last_pg    = tp[0] | (tp[1] << 8) | (tp[2] << 16) | (tp[3] << 24);
-		uint32_t first_pg   = tp[4] | (tp[5] << 8) | (tp[6] << 16) | (tp[7] << 24);
-		
-		const char *name = "?";
-		switch (i) {  /* table index = table type */
-			case 0: name = "TRACKS"; break;
-			case 1: name = "GENRES"; break;
-			case 2: name = "ARTISTS"; break;
-			case 3: name = "ALBUMS"; break;
-			case 4: name = "LABELS"; break;
-			case 5: name = "KEYS"; break;
-			case 6: name = "COLORS"; break;
-			case 7: name = "PLAYLIST_TREE"; break;
-			case 8: name = "PLAYLIST_ENTRY"; break;
-			case 11: name = "HISTORY_PL"; break;
-			case 12: name = "HISTORY_ENT"; break;
-			case 13: name = "ARTWORK"; break;
-			case 16: name = "COLUMNS"; break;
-		}
-		
-		printf("  [%2u] %-15s first=%u last=%u\n", i, name, first_pg, last_pg);
-	}
-	
-	printf("\nRaw page dump (tracks table, first data page):\n");
-	
-	/* table pointers: 8 bytes each = {last_page, first_page}, tracks = index 0 */
-	const uint8_t *tbl_ptr = fdata + 0x20 + 0 * 8;
-	uint32_t first_page = tbl_ptr[4] | (tbl_ptr[5] << 8) | 
-	                      (tbl_ptr[6] << 16) | (tbl_ptr[7] << 24);
-	
-	printf("  tracks table first_page index: %u\n", first_page);
-	
-	/* Trace the full page chain */
-	printf("\n  Track page chain:\n");
+	printf("\nFile header raw bytes (first 64):\n      ");
+	dbg_dump(db->data, db->data_len, 0, 64, 16, 0);
+
+	uint32_t first_page = 0;
+
+	dbg_table_pointers(db, &first_page);
+
+	printf("\nTrack page chain:\n");
+
 	uint32_t pg = first_page;
-	int count = 0;
-	while (pg && pg != 0xffffffff && count < 100) {
-		if ((size_t)pg * page_size >= db->data_len) {
+
+	for (int count = 0; pg && pg != 0xffffffff && count < 100; count++) {
+		const uint8_t    *p = dbg_page(db, pg);
+		pdb_page_header_t ph;
+
+		if (!p) {
 			printf("    page %u: OUT OF RANGE\n", pg);
 			break;
 		}
-		const uint8_t *p = fdata + pg * page_size;
-		uint32_t next = p[12] | (p[13] << 8) | (p[14] << 16) | (p[15] << 24);
-		uint32_t type = p[8] | (p[9] << 8) | (p[10] << 16) | (p[11] << 24);
-		uint8_t  flags = p[0x19];
-		uint16_t nrows = p[page_size - 2] | (p[page_size - 1] << 8);
-		printf("    page %u: type=%u flags=0x%02x nrows=%u next=%u\n",
-		       pg, type, flags, nrows, next);
-		pg = next;
-		count++;
+
+		memcpy(&ph, p, sizeof ph);
+		printf("    page %u: type=%u flags=0x%02x next=%u\n",
+		       pg, ph.table_type, ph.page_flags, ph.next_page);
+		pg = ph.next_page;
 	}
-	
-	/* Dump page 2 row data specifically */
-	printf("\n  Page 2 detailed:\n");
-	const uint8_t *pg2 = fdata + 2 * page_size;
-	uint16_t pg2_nrows = pg2[page_size - 2] | (pg2[page_size - 1] << 8);
-	printf("    nrows from index: %u\n", pg2_nrows);
-	printf("    last 16 bytes: ");
-	for (int i = 16; i > 0; i--)
-		printf("%02x ", pg2[page_size - i]);
-	printf("\n");
-	
-	/* Get row 0 offset using our formula */
-	if (pg2_nrows > 0) {
-		/* row offsets: page_size - 4 - (nrows - 1 - i) * 2 */
-		size_t slot0 = page_size - 4 - (pg2_nrows - 1) * 2;
-		uint16_t row0_off = pg2[slot0] | (pg2[slot0 + 1] << 8);
-		printf("    row0 slot at offset %zu: 0x%04x\n", slot0, row0_off);
-		
-		/* Dump from page header end (0x28) to see structure */
-		printf("    data from 0x28 (after header):\n      ");
-		for (int i = 0; i < 128; i++) {
-			printf("%02x ", pg2[0x28 + i]);
-			if ((i + 1) % 32 == 0) printf("\n      ");
-		}
-		printf("\n");
-		
-		/* Also dump what's at row0_off */
-		if (row0_off > 0x28 && row0_off < page_size - 50) {
-			printf("    row0 data at 0x%04x:\n      ", row0_off);
-			for (int i = 0; i < 128; i++) {
-				printf("%02x ", pg2[row0_off + i]);
-				if ((i + 1) % 32 == 0) printf("\n      ");
-			}
-			printf("\n      ASCII: ");
-			for (int i = 0; i < 128; i++) {
-				uint8_t c = pg2[row0_off + i];
-				printf("%c", (c >= 32 && c < 127) ? c : '.');
-			}
-			printf("\n");
+
+	if (first_page > 0) {
+		const uint8_t *p = dbg_page(db, first_page);
+
+		dbg_page_detail(db, first_page);
+
+		/* the first page of a table holds no rows: show the next one too */
+		if (p) {
+			pdb_page_header_t ph;
+
+			memcpy(&ph, p, sizeof ph);
+			if (ph.next_page && ph.next_page != 0xffffffff)
+				dbg_page_detail(db, ph.next_page);
 		}
 	}
-	
-	if (first_page > 0 && (size_t)first_page * page_size < db->data_len) {
-		const uint8_t *page = fdata + first_page * page_size;
-		
-		printf("  page header bytes:\n    ");
-		for (int i = 0; i < 40; i++)
-			printf("%02x ", page[i]);
-		printf("\n");
-		
-		/* parse page header manually */
-		uint32_t page_idx = page[4] | (page[5] << 8) | (page[6] << 16) | (page[7] << 24);
-		uint32_t tbl_type = page[8] | (page[9] << 8) | (page[10] << 16) | (page[11] << 24);
-		uint32_t next_pg  = page[12] | (page[13] << 8) | (page[14] << 16) | (page[15] << 24);
-		uint8_t  num_rows_small = page[0x18];
-		uint8_t  page_flags = page[0x19];
-		uint16_t num_rows_large = page[0x1e] | (page[0x1f] << 8);
-		
-		printf("  page_idx=%u tbl_type=%u next_pg=%u\n", page_idx, tbl_type, next_pg);
-		printf("  num_rows_small=%u page_flags=0x%02x num_rows_large=%u\n",
-		       num_rows_small, page_flags, num_rows_large);
-		
-		/* row index at end of page */
-		printf("  last 32 bytes of page (row index area):\n    ");
-		for (int i = 32; i > 0; i--)
-			printf("%02x ", page[page_size - i]);
-		printf("\n");
-		
-		/* dump last 16 bytes as uint16_t values */
-		printf("  as uint16_t (from end): ");
-		for (int i = 1; i <= 8; i++) {
-			uint16_t v = page[page_size - i*2] | (page[page_size - i*2 + 1] << 8);
-			printf("[-%d]=0x%04x ", i, v);
-		}
-		printf("\n");
-		
-		/* try different interpretations */
-		uint16_t last1 = page[page_size - 2] | (page[page_size - 1] << 8);
-		uint16_t last2 = page[page_size - 4] | (page[page_size - 3] << 8);
-		uint16_t last3 = page[page_size - 6] | (page[page_size - 5] << 8);
-		uint16_t last4 = page[page_size - 8] | (page[page_size - 7] << 8);
-		
-		printf("  interpretation A: presence=0x%04x row0_off=0x%04x row1_off=0x%04x\n",
-		       last1, last2, last3);
-		printf("  interpretation B: row_count=%u row0_off=0x%04x\n",
-		       last1, last4);
-		
-		/* try offset 0x0268 */
-		if (last4 > 0x28 && last4 < page_size - 100) {
-			printf("  data at offset 0x%04x:\n    ", last4);
-			for (int i = 0; i < 80; i++)
-				printf("%02x ", page[last4 + i]);
-			printf("\n    as ASCII: ");
-			for (int i = 0; i < 80; i++) {
-				uint8_t c = page[last4 + i];
-				printf("%c", (c >= 32 && c < 127) ? c : '.');
-			}
-			printf("\n");
-		}
-	} else {
-		printf("  ERROR: first_page=%u out of range (data_len=%zu, page_size=%u)\n",
-		       first_page, db->data_len, page_size);
-	}
-	
+
 	/* dump first few tracks with all fields */
 	printf("\nFirst 5 tracks (parsed):\n");
 	for (size_t i = 0; i < db->num_tracks && i < 5; i++) {

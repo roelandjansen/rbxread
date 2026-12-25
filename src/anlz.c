@@ -15,8 +15,6 @@
 #include <string.h>
 #include <strings.h>
 #include <errno.h>
-#include <wchar.h>
-#include <locale.h>
 #include <iconv.h>
 #include <unistd.h>
 #include <fcntl.h>
@@ -110,6 +108,28 @@ static void walk_sections(const uint8_t *data, size_t data_len,
 // Section callbacks
 //
 
+/* decode_utf16be takes 16 bits: longer text is cut, not wrapped around */
+static uint16_t utf16_len(size_t n)
+{
+	return (uint16_t)((n > UINT16_MAX ? UINT16_MAX : n) & ~(size_t)1);
+}
+
+/* One more cue, zeroed; NULL when out of memory, the list as it was */
+static anlz_cue_t *add_cue(anlz_file_t *anlz)
+{
+	anlz_cue_t *grown = realloc(anlz->cues,
+	                            (anlz->num_cues + 1) * sizeof(anlz_cue_t));
+
+	if (!grown)
+		return NULL;
+
+	anlz->cues = grown;
+
+	anlz_cue_t *c = &grown[anlz->num_cues++];
+	memset(c, 0, sizeof *c);
+	return c;
+}
+
 typedef struct {
 	anlz_file_t *anlz;
 } parse_ctx_t;
@@ -124,6 +144,7 @@ static int cb_section(const uint8_t *hdr, const uint8_t *body,
 	if (memcmp(tag, ANLZ_TAG_BEAT_GRID, 4) == 0 && body_len >= 8) {
 		uint32_t num = (uint32_t)(body_len / sizeof(anlz_beat_t));
 
+		free(anlz->beats);   /* a file may hold the section twice */
 		anlz->beats     = malloc(num * sizeof(anlz_beat_t));
 		anlz->num_beats = 0;
 
@@ -145,7 +166,7 @@ static int cb_section(const uint8_t *hdr, const uint8_t *body,
 	/* Track file path: len_path lives inside the section header (already
 	 * skipped via len_header), so body itself is the UTF-16BE path text. */
 	if (memcmp(tag, ANLZ_TAG_PATH, 4) == 0 && body_len > 0) {
-		uint16_t len_bytes = (uint16_t)(body_len & ~1u);
+		uint16_t len_bytes = utf16_len(body_len);
 		free(anlz->track_path);
 		anlz->track_path = decode_utf16be(body, len_bytes);
 		return 0;
@@ -167,18 +188,15 @@ static int cb_section(const uint8_t *hdr, const uint8_t *body,
 			if (entry_len < sizeof(anlz_cue_entry_t) || off + entry_len > body_len)
 				break;
 
-			anlz->cues = realloc(anlz->cues,
-			                     (anlz->num_cues + 1) * sizeof(anlz_cue_t));
+			anlz_cue_t *c = add_cue(anlz);
 
-			if (!anlz->cues)
+			if (!c)
 				break;
 
 			uint32_t hot_cue = u32be((const uint8_t *)&ce->hot_cue);
 			uint8_t  is_loop = (ce->type == 2) ? 1 : 0;
 
-			anlz_cue_t *c = &anlz->cues[anlz->num_cues++];
-			memset(c, 0, sizeof *c);
-			c->hot_cue      = (uint8_t)hot_cue;
+			c->hot_cue      = hot_cue > UINT8_MAX ? UINT8_MAX : (uint8_t)hot_cue;
 			c->type         = hot_cue ? ANLZ_CUE_HOT : ANLZ_CUE_MEMORY;
 			c->is_loop      = is_loop;
 			c->time_ms      = u32be((const uint8_t *)&ce->time_ms);
@@ -212,19 +230,16 @@ static int cb_section(const uint8_t *hdr, const uint8_t *body,
 			if (entry_len < FIXED_LEN || off + entry_len > body_len)
 				break;
 
-			anlz->cues = realloc(anlz->cues,
-			                     (anlz->num_cues + 1) * sizeof(anlz_cue_t));
+			anlz_cue_t *c = add_cue(anlz);
 
-			if (!anlz->cues)
+			if (!c)
 				break;
 
 			uint32_t hot_cue     = u32be((const uint8_t *)&ce->hot_cue);
 			uint8_t  is_loop     = (ce->type == 2) ? 1 : 0;
 			uint32_t len_comment = u32be((const uint8_t *)&ce->len_comment);
 
-			anlz_cue_t *c = &anlz->cues[anlz->num_cues++];
-			memset(c, 0, sizeof *c);
-			c->hot_cue      = (uint8_t)hot_cue;
+			c->hot_cue      = hot_cue > UINT8_MAX ? UINT8_MAX : (uint8_t)hot_cue;
 			c->type         = hot_cue ? ANLZ_CUE_HOT : ANLZ_CUE_MEMORY;
 			c->is_loop      = is_loop;
 			c->time_ms      = u32be((const uint8_t *)&ce->time_ms);
@@ -235,15 +250,16 @@ static int cb_section(const uint8_t *hdr, const uint8_t *body,
 			 * the four color bytes (code, r, g, b) follow it */
 			size_t comment_off = off + FIXED_LEN;
 
-			if (len_comment > 0 &&
-			    comment_off + len_comment <= body_len) {
+			/* within this entry, not merely within the section: a longer
+			 * length would show the next entry's bytes as text */
+			if (len_comment > 0 && len_comment <= entry_len - FIXED_LEN) {
 				c->comment = decode_utf16be(body + comment_off,
-				                            (uint16_t)len_comment);
+				                            utf16_len(len_comment));
 			}
 
-			size_t color_off = comment_off + len_comment;
+			size_t color_off = comment_off + (size_t)len_comment;
 
-			if (color_off + 4 <= body_len && color_off + 4 <= off + entry_len) {
+			if (color_off + 4 <= off + entry_len) {
 				const uint8_t *col = body + color_off;
 				/* col[0] = color_code (palette index), unused here */
 				c->color_r = col[1];
@@ -260,6 +276,7 @@ static int cb_section(const uint8_t *hdr, const uint8_t *body,
 	/* Monochrome waveform preview (legacy players, 400 bytes) */
 	if (memcmp(tag, ANLZ_TAG_WAVEFORM_SMALL, 4) == 0
 	    && body_len >= ANLZ_WAVEFORM_PREVIEW_COLS + 4) {
+		free(anlz->waveform_preview);   /* a file may hold the section twice */
 		anlz->waveform_preview = malloc(sizeof(anlz_waveform_preview_t));
 
 		if (anlz->waveform_preview)
@@ -281,7 +298,7 @@ anlz_file_t *anlz_open(const char *path)
 	FILE *f = fopen(path, "rb");
 
 	if (!f) {
-		fwprintf(stderr, L"anlz_open: cannot open '%s': %s\n",
+		fprintf(stderr, "anlz_open: cannot open '%s': %s\n",
 		         path, strerror(errno));
 		return NULL;
 	}
@@ -291,7 +308,7 @@ anlz_file_t *anlz_open(const char *path)
 	rewind(f);
 
 	if (flen < (long)sizeof(anlz_file_header_t)) {
-		fwprintf(stderr, L"anlz_open: file too small\n");
+		fprintf(stderr, "anlz_open: file too small\n");
 		fclose(f);
 		return NULL;
 	}
@@ -313,7 +330,7 @@ anlz_file_t *anlz_open(const char *path)
 	}
 
 	if ((long)fread(anlz->data, 1, flen, f) != flen) {
-		fwprintf(stderr, L"anlz_open: short read\n");
+		fprintf(stderr, "anlz_open: short read\n");
 		free(anlz->data);
 		free(anlz);
 		fclose(f);
@@ -323,7 +340,7 @@ anlz_file_t *anlz_open(const char *path)
 	fclose(f);
 
 	if (memcmp(anlz->data, ANLZ_FILE_MAGIC, 4) != 0) {
-		fwprintf(stderr, L"anlz_open: bad magic in '%s'\n", path);
+		fprintf(stderr, "anlz_open: bad magic in '%s'\n", path);
 		free(anlz->data);
 		free(anlz);
 		return NULL;
@@ -707,6 +724,13 @@ static int cues_round_trip_ok(const anlz_cue_t *expected, uint32_t num_expected,
 
 int anlz_write_cues(const char *path, const anlz_cue_t *cues, uint32_t num_cues)
 {
+	/* the section header counts its entries in 16 bits */
+	if (num_cues > UINT16_MAX) {
+		fprintf(stderr, "anlz_write_cues: %u cues, at most %u\n",
+		        num_cues, (unsigned)UINT16_MAX);
+		return -1;
+	}
+
 	//
 	// 1. Read the whole file into memory.
 	//
@@ -714,7 +738,7 @@ int anlz_write_cues(const char *path, const anlz_cue_t *cues, uint32_t num_cues)
 	FILE *f = fopen(path, "rb");
 
 	if (!f) {
-		fwprintf(stderr, L"anlz_write_cues: cannot open '%s': %s\n",
+		fprintf(stderr, "anlz_write_cues: cannot open '%s': %s\n",
 		         path, strerror(errno));
 		return -1;
 	}
@@ -724,7 +748,7 @@ int anlz_write_cues(const char *path, const anlz_cue_t *cues, uint32_t num_cues)
 	rewind(f);
 
 	if (flen < (long)sizeof(anlz_file_header_t)) {
-		fwprintf(stderr, L"anlz_write_cues: file too small\n");
+		fprintf(stderr, "anlz_write_cues: file too small\n");
 		fclose(f);
 		return -1;
 	}
@@ -732,7 +756,7 @@ int anlz_write_cues(const char *path, const anlz_cue_t *cues, uint32_t num_cues)
 	uint8_t *orig = malloc((size_t)flen);
 
 	if (!orig || (long)fread(orig, 1, flen, f) != flen) {
-		fwprintf(stderr, L"anlz_write_cues: short read on '%s'\n", path);
+		fprintf(stderr, "anlz_write_cues: short read on '%s'\n", path);
 		free(orig);
 		fclose(f);
 		return -1;
@@ -741,7 +765,7 @@ int anlz_write_cues(const char *path, const anlz_cue_t *cues, uint32_t num_cues)
 	fclose(f);
 
 	if (memcmp(orig, ANLZ_FILE_MAGIC, 4) != 0) {
-		fwprintf(stderr, L"anlz_write_cues: bad magic in '%s'\n", path);
+		fprintf(stderr, "anlz_write_cues: bad magic in '%s'\n", path);
 		free(orig);
 		return -1;
 	}
@@ -815,7 +839,7 @@ int anlz_write_cues(const char *path, const anlz_cue_t *cues, uint32_t num_cues)
 	}
 
 	if (build_failed) {
-		fwprintf(stderr, L"anlz_write_cues: failed to build cue section(s)\n");
+		fprintf(stderr, "anlz_write_cues: failed to build cue section(s)\n");
 		free(orig);
 		free(mem_cues);
 		free(hot_cues);
@@ -842,8 +866,8 @@ int anlz_write_cues(const char *path, const anlz_cue_t *cues, uint32_t num_cues)
 		/* The value comes from the file: it must lie within it, or the
 		 * splice below copies past the end of orig and out. */
 		if (insert_at < sizeof(anlz_file_header_t) || insert_at > (size_t)flen) {
-			fwprintf(stderr,
-			        L"anlz_write_cues: invalid header length %zu in '%s'\n",
+			fprintf(stderr,
+			        "anlz_write_cues: invalid header length %zu in '%s'\n",
 			        insert_at, path);
 			free(orig);
 			free(mem_cues);
@@ -918,8 +942,8 @@ int anlz_write_cues(const char *path, const anlz_cue_t *cues, uint32_t num_cues)
 	free(hot_cues);
 
 	if (!ok) {
-		fwprintf(stderr,
-		        L"anlz_write_cues: self-check failed for '%s', nothing written\n",
+		fprintf(stderr,
+		        "anlz_write_cues: self-check failed for '%s', nothing written\n",
 		        path);
 		free(out);
 		return -1;
@@ -934,7 +958,7 @@ int anlz_write_cues(const char *path, const anlz_cue_t *cues, uint32_t num_cues)
 
 	if (snprintf(bak_path, sizeof bak_path, "%s.bak", path) >= (int)sizeof bak_path ||
 	    snprintf(tmp_path, sizeof tmp_path, "%s.tmp", path) >= (int)sizeof tmp_path) {
-		fwprintf(stderr, L"anlz_write_cues: path too long\n");
+		fprintf(stderr, "anlz_write_cues: path too long\n");
 		free(out);
 		return -1;
 	}
@@ -955,34 +979,39 @@ int anlz_write_cues(const char *path, const anlz_cue_t *cues, uint32_t num_cues)
 		close(tfd);
 
 	if (!tf) {
-		fwprintf(stderr, L"anlz_write_cues: cannot create '%s': %s\n",
+		fprintf(stderr, "anlz_write_cues: cannot create '%s': %s\n",
 		         tmp_path, strerror(errno));
 		free(out);
 		return -1;
 	}
 
 	size_t written = fwrite(out, 1, outpos, tf);
-	int    wok      = (written == outpos) && (fflush(tf) == 0);
-	fclose(tf);
+	int    wok      = (written == outpos) && (fflush(tf) == 0)
+	                  && (fsync(fileno(tf)) == 0);
+
+	if (fclose(tf) != 0)
+		wok = 0;   /* on the stick, or the original stays */
+
 	free(out);
 
 	if (!wok) {
-		fwprintf(stderr, L"anlz_write_cues: write error on '%s'\n", tmp_path);
+		fprintf(stderr, "anlz_write_cues: write error on '%s'\n", tmp_path);
 		unlink(tmp_path);
 		return -1;
 	}
 
 	if (rename(path, bak_path) != 0) {
-		fwprintf(stderr, L"anlz_write_cues: cannot back up '%s': %s\n",
+		fprintf(stderr, "anlz_write_cues: cannot back up '%s': %s\n",
 		         path, strerror(errno));
 		unlink(tmp_path);
 		return -1;
 	}
 
 	if (rename(tmp_path, path) != 0) {
-		fwprintf(stderr, L"anlz_write_cues: cannot install '%s': %s\n",
+		fprintf(stderr, "anlz_write_cues: cannot install '%s': %s\n",
 		         path, strerror(errno));
 		rename(bak_path, path);   /* best-effort restore */
+		unlink(tmp_path);
 		return -1;
 	}
 
