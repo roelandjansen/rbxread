@@ -499,7 +499,7 @@ static uint8_t *build_pcob_section(const anlz_cue_t *cues, uint32_t num,
 		put_u32be(p + 0x08, 0x38);
 		put_u32be(p + 0x0c, c->hot_cue);
 		put_u32be(p + 0x10, 0);                  /* status: not an active loop */
-		put_u32be(p + 0x14, 0x00100000);         /* unknown, observed constant */
+		put_u32be(p + 0x14, 0x00010000);         /* unknown, observed constant */
 		put_u16be(p + 0x18, i == 0 ? 0xffff : (uint16_t)(i - 1));
 		put_u16be(p + 0x1a, i == num - 1 ? 0xffff : (uint16_t)(i + 1));
 		p[0x1c] = c->is_loop ? 2 : 1;

@@ -76,12 +76,13 @@ rbxread uses `iconv(3)` to convert UTF-16LE strings to UTF-8.
 
 | Slot | Field |
 |------|-------|
-| 2 | title |
-| 4 | artist |
-| 6 | album |
-| 9 | comment |
-| 15 | file_path |
-| 19 | analyze_path |
+| 14 | analyze_path |
+| 16 | comment |
+| 17 | title |
+| 19 | file name |
+| 20 | file_path |
+
+Artist and album are not strings in the track row: it holds their ids.
 
 Note: Slots are extracted from the 21-entry offset table at 0x5e. Each offset
 is 2 bytes (little-endian) pointing to a DeviceSQL string in the row data.
