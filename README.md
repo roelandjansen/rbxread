@@ -128,32 +128,32 @@ Requires gcc and glibc (iconv included). Tested on Linux x86-64.
 
 ```sh
 # library summary
-./rbxread /mnt/usb/PIONEER/rekordbox/export.pdb
+./rbxread /mnt/usb
 
 # list all tracks (table format)
-./rbxread /mnt/usb/PIONEER/rekordbox/export.pdb tracks
+./rbxread /mnt/usb tracks
 
 # export all tracks to CSV with full metadata
-./rbxread /mnt/usb/PIONEER/rekordbox/export.pdb tracks --csv > library.csv
+./rbxread /mnt/usb tracks --csv > library.csv
 
 # list all playlists
-./rbxread /mnt/usb/PIONEER/rekordbox/export.pdb playlists
+./rbxread /mnt/usb playlists
 
 # show one track by id
-./rbxread /mnt/usb/PIONEER/rekordbox/export.pdb track 42
+./rbxread /mnt/usb track 42
 
 # list tracks in a playlist (by name or id)
-./rbxread /mnt/usb/PIONEER/rekordbox/export.pdb playlist "My Techno Set"
-./rbxread /mnt/usb/PIONEER/rekordbox/export.pdb playlist 3
+./rbxread /mnt/usb playlist "My Techno Set"
+./rbxread /mnt/usb playlist 3
 
 # show session history playlists
-./rbxread /mnt/usb/PIONEER/rekordbox/export.pdb history
+./rbxread /mnt/usb history
 
 # search tracks by title or artist
-./rbxread /mnt/usb/PIONEER/rekordbox/export.pdb search "Marten Hørger"
+./rbxread /mnt/usb search "Marten Hørger"
 
 # inspect an ANLZ analysis file
-./rbxread /mnt/usb/PIONEER/rekordbox/export.pdb anlz \
+./rbxread --debug anlz \
   /mnt/usb/PIONEER/USBANLZ/P016/0000875E/ANLZ0000.DAT
 
 # export every track's cues to CSV

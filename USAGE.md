@@ -126,7 +126,7 @@ rather than fully specified, so treat this as best-effort.
 
 ### 10. Inspect ANLZ Files
 ```bash
-./rbxread /mnt/usb anlz /PIONEER/USBANLZ/P016/0000875E/ANLZ0000.DAT
+./rbxread --debug anlz /mnt/usb/PIONEER/USBANLZ/P016/0000875E/ANLZ0000.DAT
 ```
 **Shows:**
 - Beat grid (BPM changes, beat positions)
@@ -314,7 +314,7 @@ _rbxread_complete() {
     local prev="${COMP_WORDS[COMP_CWORD-1]}"
     
     if [[ ${COMP_CWORD} -eq 2 ]]; then
-        COMPREPLY=($(compgen -W "tracks playlists playlist track history search anlz" -- "$cur"))
+        COMPREPLY=($(compgen -W "tracks playlists playlist track history search settings" -- "$cur"))
     fi
 }
 complete -F _rbxread_complete rbxread
