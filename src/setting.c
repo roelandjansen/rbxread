@@ -221,9 +221,9 @@ static const char *auto_cue_level(uint8_t v)
 static const char *language(uint8_t v)
 {
 	switch (v) {
-	case 0x80: return "english";
-	case 0x81: return "french";
-	case 0x82: return "english (alt)";
+	case 0x80:
+	case 0x81: return "english";
+	case 0x82: return "french";
 	case 0x83: return "german";
 	case 0x84: return "italian";
 	case 0x85: return "dutch";

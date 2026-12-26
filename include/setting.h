@@ -72,7 +72,7 @@ typedef struct {
 	 * lcd_brightness:  0x81=1 … 0x85=5
 	 * quantize:        0x80=off  0x81=on
 	 * auto_cue_level:  0x80=−36dB … 0x87=−78dB  0x88=memory
-	 * language:        0x80=english … 0x92=turkish  (see language() decoder)
+	 * language:        0x81=english  0x82=french … 0x92=turkish  (see language() decoder)
 	 * unknown_0d:      typically 0x00
 	 * jog_ring_brightness:  0x80=off  0x81=dark  0x82=bright
 	 * jog_ring_indicator:   0x80=off  0x81=on

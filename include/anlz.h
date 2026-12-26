@@ -111,7 +111,7 @@ typedef struct __attribute__((packed)) {
 //   0x00 tag[4] "PCPT"   0x04 len_header(=0x1c)  0x08 len_entry(=0x38)
 //   0x0c hot_cue[4]      (0 = memory cue, 1-8 = hot cue slot A-H)
 //   0x10 status[4]       (0 = normal, 4 = active loop)
-//   0x14 unknown[4]      (always 0x00100000)
+//   0x14 unknown[4]      (always 0x00010000)
 //   0x18 order_first[2]  0x1a order_last[2]  (sort order hints)
 //   0x1c type[1]         (1 = position, 2 = loop)
 //   0x1d unknown[3]      (always 0x0003e8)
@@ -126,7 +126,7 @@ typedef struct __attribute__((packed)) {
 	uint32_t len_entry;         /* = 0x38 (56) */
 	uint32_t hot_cue;           /* 0x0c: 0 = memory cue; 1-8 = hot cue slot A-H */
 	uint32_t status;            /* 0x10: 0 = normal, 4 = active loop */
-	uint32_t unknown0;          /* 0x14: always 0x00100000 */
+	uint32_t unknown0;          /* 0x14: always 0x00010000 */
 	uint16_t order_first;       /* 0x18 */
 	uint16_t order_last;        /* 0x1a */
 	uint8_t  type;              /* 0x1c: 1 = position, 2 = loop */

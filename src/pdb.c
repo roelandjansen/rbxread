@@ -396,7 +396,7 @@ static int parse_track_row(const uint8_t *r, const uint8_t *end,
 	t.title = strdup(strings[17] && strings[17][0] ? strings[17] : "");  /* Slot 17, not 2 */
 	t.artist = strdup(strings[4] && strings[4][0] ? strings[4] : "");
 	t.album = strdup(strings[6] && strings[6][0] ? strings[6] : "");
-	t.comment = strdup(strings[9] && strings[9][0] ? strings[9] : "");
+	t.comment = strdup(strings[16] && strings[16][0] ? strings[16] : "");
 	
 	/* File path - try slot 20 first (common in RB6), fallback to 15, then search */
 	if (strings[20] && strings[20][0] && (strings[20][0] == '/' || strstr(strings[20], "Contents"))) {
@@ -618,9 +618,23 @@ static int parse_album_row(const uint8_t *r, const uint8_t *end, dyn_array_t *ar
 	pdb_album_t  a;
 
 	memset(&a, 0, sizeof a);
-	a.artist_id = u32le(r + 0x00);
-	a.id        = u32le(r + 0x08);
-	a.name      = pdb_decode_string(r, u16le(r + 0x0e), end);
+	/*
+	 * Album row: subtype (u16), index_shift (u16), unknown (u32), artist_id
+	 * (u32), id (u32), unknown (u32), 0x03, name offset (u8).  A subtype with
+	 * bit 2 set has a 16-bit name offset at 0x16 instead.
+	 */
+	if (!room(r, 0x16, end))
+		return 0;
+	a.artist_id = u32le(r + 0x08);
+	a.id        = u32le(r + 0x0c);
+
+	uint16_t ofs = r[0x15];
+	if (u16le(r) & 0x04) {
+		if (!room(r, 0x18, end))
+			return 0;
+		ofs = u16le(r + 0x16);
+	}
+	a.name = pdb_decode_string(r, ofs, end);
 
 	if (dyn_push(arr, &a) != 0) {
 		free(a.name);
